@@ -7,16 +7,22 @@ import '../widgets/fluid_pressable.dart';
 import '../widgets/pair_sheet.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, required this.controller});
+  const HomeScreen({
+    super.key,
+    required this.controller,
+    this.onOpenSetupGuide,
+  });
 
   final AirdraftBridgeController controller;
+  final VoidCallback? onOpenSetupGuide;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
-  int _tabIndex = 0;
+  late final PageController _pageController;
+  final ValueNotifier<double> _pageProgress = ValueNotifier<double>(0.0);
 
   AirdraftBridgeController get _ctrl => widget.controller;
 
@@ -24,10 +30,34 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _pageController = PageController();
+    _pageController.addListener(_onPageScroll);
+  }
+
+  void _onPageScroll() {
+    if (_pageController.hasClients) {
+      _pageProgress.value = _pageController.page ?? 0.0;
+    }
+  }
+
+  void _selectTab(int index) {
+    final reducedMotion = MediaQuery.disableAnimationsOf(context);
+    if (reducedMotion) {
+      _pageController.jumpToPage(index);
+    } else {
+      _pageController.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 260),
+        curve: AirdraftMotion.easeOut,
+      );
+    }
   }
 
   @override
   void dispose() {
+    _pageController.removeListener(_onPageScroll);
+    _pageController.dispose();
+    _pageProgress.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -40,8 +70,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _scanQrToPair() async {
+    await _ctrl.scanQrAndPair();
+  }
+
   Future<void> _openPairSheet() async {
-    final result = await showAirdraftPairSheet(context, existing: _ctrl.pairing);
+    final result = await showAirdraftPairSheet(
+      context,
+      existing: _ctrl.pairing,
+      onScanQr: _ctrl.scanQrAndPair,
+    );
     if (result != null) {
       await _ctrl.saveAndConnect(result);
     }
@@ -127,38 +165,31 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           backgroundColor: c.canvas,
           body: Stack(
             children: [
-              // Main scrollable content passing beneath translucent top & bottom chrome
+              // Main horizontally swipeable pages — zero card overlap, 1:1 interruptible motion
               Positioned.fill(
-                child: AnimatedSwitcher(
-                  duration: MediaQuery.disableAnimationsOf(context)
-                      ? Duration.zero
-                      : AirdraftMotion.uiStandard,
-                  switchInCurve: AirdraftMotion.easeOut,
-                  switchOutCurve: AirdraftMotion.easeOut,
-                  transitionBuilder: (child, anim) {
-                    return FadeTransition(
-                      opacity: anim,
-                      child: ScaleTransition(
-                        scale: Tween<double>(begin: 0.985, end: 1.0).animate(anim),
-                        child: child,
+                child: PageView(
+                  controller: _pageController,
+                  physics: const BouncingScrollPhysics(),
+                  children: [
+                    RepaintBoundary(
+                      child: _TunnelView(
+                        controller: _ctrl,
+                        topPadding: topInset + 76,
+                        bottomPadding: bottomInset + 104,
+                        onScanQrTap: _scanQrToPair,
+                        onPairTap: _openPairSheet,
+                        onManualPortTap: _openManualPortDialog,
+                        onOpenSetupGuide: widget.onOpenSetupGuide,
                       ),
-                    );
-                  },
-                  child: _tabIndex == 0
-                      ? _TunnelView(
-                          key: const ValueKey('tunnel'),
-                          controller: _ctrl,
-                          topPadding: topInset + 76,
-                          bottomPadding: bottomInset + 104,
-                          onPairTap: _openPairSheet,
-                          onManualPortTap: _openManualPortDialog,
-                        )
-                      : _BuildsView(
-                          key: const ValueKey('builds'),
-                          controller: _ctrl,
-                          topPadding: topInset + 76,
-                          bottomPadding: bottomInset + 104,
-                        ),
+                    ),
+                    RepaintBoundary(
+                      child: _BuildsView(
+                        controller: _ctrl,
+                        topPadding: topInset + 76,
+                        bottomPadding: bottomInset + 104,
+                      ),
+                    ),
+                  ],
                 ),
               ),
 
@@ -170,20 +201,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 child: _TopChromeBar(
                   topInset: topInset,
                   isConnected: _ctrl.isConnected,
+                  onScanQrTap: _scanQrToPair,
                   onPairTap: _openPairSheet,
                 ),
               ),
 
-              // Floating translucent bottom segmented navigation pill
+              // Floating translucent bottom segmented navigation pill tracking PageController 1:1
               Positioned(
                 left: 0,
                 right: 0,
                 bottom: bottomInset + 18,
                 child: Center(
-                  child: FluidSegmentedPill(
-                    selectedIndex: _tabIndex,
-                    onChanged: (idx) => setState(() => _tabIndex = idx),
-                    buildBadgeCount: _ctrl.builds.length,
+                  child: ValueListenableBuilder<double>(
+                    valueListenable: _pageProgress,
+                    builder: (context, progress, _) {
+                      return FluidSegmentedPill(
+                        pageProgress: progress,
+                        onChanged: _selectTab,
+                        buildBadgeCount: _ctrl.builds.length,
+                      );
+                    },
                   ),
                 ),
               ),
@@ -199,11 +236,13 @@ class _TopChromeBar extends StatelessWidget {
   const _TopChromeBar({
     required this.topInset,
     required this.isConnected,
+    required this.onScanQrTap,
     required this.onPairTap,
   });
 
   final double topInset;
   final bool isConnected;
+  final VoidCallback onScanQrTap;
   final VoidCallback onPairTap;
 
   @override
@@ -244,7 +283,7 @@ class _TopChromeBar extends StatelessWidget {
           ),
           const Spacer(),
           FluidPressable(
-            onTap: onPairTap,
+            onTap: onScanQrTap,
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
               decoration: BoxDecoration(
@@ -255,10 +294,14 @@ class _TopChromeBar extends StatelessWidget {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.qr_code_rounded, size: 16, color: c.inkPrimary),
+                  Icon(
+                    Icons.qr_code_scanner_rounded,
+                    size: 16,
+                    color: c.inkPrimary,
+                  ),
                   const SizedBox(width: 6),
                   Text(
-                    'Pair',
+                    'Scan QR',
                     style: TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w600,
@@ -266,6 +309,24 @@ class _TopChromeBar extends StatelessWidget {
                     ),
                   ),
                 ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          FluidPressable(
+            onTap: onPairTap,
+            child: Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                color: c.surface,
+                shape: BoxShape.circle,
+                border: Border.all(color: c.hairline),
+              ),
+              child: Icon(
+                Icons.tune_rounded,
+                size: 17,
+                color: c.inkPrimary,
               ),
             ),
           ),
@@ -277,19 +338,22 @@ class _TopChromeBar extends StatelessWidget {
 
 class _TunnelView extends StatelessWidget {
   const _TunnelView({
-    super.key,
     required this.controller,
     required this.topPadding,
     required this.bottomPadding,
+    required this.onScanQrTap,
     required this.onPairTap,
     required this.onManualPortTap,
+    this.onOpenSetupGuide,
   });
 
   final AirdraftBridgeController controller;
   final double topPadding;
   final double bottomPadding;
+  final VoidCallback onScanQrTap;
   final VoidCallback onPairTap;
   final VoidCallback onManualPortTap;
+  final VoidCallback? onOpenSetupGuide;
 
   @override
   Widget build(BuildContext context) {
@@ -358,6 +422,66 @@ class _TunnelView extends StatelessWidget {
                     : 'Pair with `airdraft pair` on your Mac to stream `flutter run` and APK builds over Wi-Fi or 4G/5G.',
                 style: Theme.of(context).textTheme.bodyMedium,
               ),
+              if (controller.isWakingRelay) ...[
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(11),
+                  decoration: BoxDecoration(
+                    color: c.warning.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: c.warning.withValues(alpha: 0.28),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: c.warning,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Waking cloud relay from sleep — takes ~15–25s on first connect.',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500,
+                            color: c.warning,
+                            height: 1.35,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (controller.pairNotice != null) ...[
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(11),
+                  decoration: BoxDecoration(
+                    color: c.accent.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: c.accent.withValues(alpha: 0.25),
+                    ),
+                  ),
+                  child: Text(
+                    controller.pairNotice!,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: c.accent,
+                      height: 1.35,
+                    ),
+                  ),
+                ),
+              ],
               if (controller.errorMessage != null) ...[
                 const SizedBox(height: 12),
                 Container(
@@ -417,7 +541,7 @@ class _TunnelView extends StatelessWidget {
               // Primary Action Button
               FluidPressable(
                 onTap: pairing == null
-                    ? onPairTap
+                    ? onScanQrTap
                     : (controller.isTunnelRunning
                         ? controller.disconnect
                         : controller.connect),
@@ -435,25 +559,58 @@ class _TunnelView extends StatelessWidget {
                         ? Border.all(color: c.danger.withValues(alpha: 0.25))
                         : null,
                   ),
-                  child: Center(
-                    child: Text(
-                      pairing == null
-                          ? 'Pair with Computer'
-                          : (controller.isTunnelRunning
-                              ? 'Disconnect Tunnel'
-                              : 'Start Live Tunnel'),
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: -0.2,
-                        color: controller.isTunnelRunning
-                            ? c.danger
-                            : c.surface,
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      if (pairing == null) ...[
+                        Icon(
+                          Icons.qr_code_scanner_rounded,
+                          size: 18,
+                          color: c.surface,
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      Text(
+                        pairing == null
+                            ? 'Scan QR to Pair'
+                            : (controller.isTunnelRunning
+                                ? 'Disconnect Tunnel'
+                                : 'Start Live Tunnel'),
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: -0.2,
+                          color: controller.isTunnelRunning
+                              ? c.danger
+                              : c.surface,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (pairing == null) ...[
+                const SizedBox(height: 10),
+                Center(
+                  child: FluidPressable(
+                    onTap: onPairTap,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 4,
+                      ),
+                      child: Text(
+                        'Or enter pairing code manually',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                          color: c.inkSecondary,
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
+              ],
             ],
           ),
         ),
@@ -478,6 +635,16 @@ class _TunnelView extends StatelessWidget {
           padding: const EdgeInsets.symmetric(vertical: 4),
           child: Column(
             children: [
+              _ChecklistRow(
+                icon: Icons.bolt_rounded,
+                title: 'Guided Setup',
+                subtitle: controller.adbPaired
+                    ? 'Live Debug ready — tap to re-run step-by-step setup'
+                    : 'Step-by-step QR & 1-time Live Debug walkthrough',
+                ready: controller.adbPaired,
+                onTap: onOpenSetupGuide ?? controller.startAutoAdbPair,
+              ),
+              Divider(height: 1, indent: 56, color: c.hairline),
               _ChecklistRow(
                 icon: Icons.developer_mode_rounded,
                 title: 'Wireless Debugging',
@@ -527,7 +694,6 @@ class _TunnelView extends StatelessWidget {
 
 class _BuildsView extends StatelessWidget {
   const _BuildsView({
-    super.key,
     required this.controller,
     required this.topPadding,
     required this.bottomPadding,

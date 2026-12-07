@@ -1,5 +1,3 @@
-import 'dart:ui';
-
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
@@ -10,20 +8,29 @@ import 'fluid_pressable.dart';
 Future<PairingConfig?> showAirdraftPairSheet(
   BuildContext context, {
   PairingConfig? existing,
+  Future<PairingConfig?> Function()? onScanQr,
 }) {
   return showModalBottomSheet<PairingConfig>(
     context: context,
     isScrollControlled: true,
+    useSafeArea: true,
     backgroundColor: Colors.transparent,
     barrierColor: Colors.black.withValues(alpha: 0.42),
-    builder: (ctx) => _PairSheetContent(existing: existing),
+    sheetAnimationStyle: const AnimationStyle(
+      duration: Duration(milliseconds: 280),
+      reverseDuration: Duration(milliseconds: 210),
+      curve: AirdraftMotion.easeDrawer,
+      reverseCurve: AirdraftMotion.easeOut,
+    ),
+    builder: (ctx) => _PairSheetContent(existing: existing, onScanQr: onScanQr),
   );
 }
 
 class _PairSheetContent extends StatefulWidget {
-  const _PairSheetContent({this.existing});
+  const _PairSheetContent({this.existing, this.onScanQr});
 
   final PairingConfig? existing;
+  final Future<PairingConfig?> Function()? onScanQr;
 
   @override
   State<_PairSheetContent> createState() => _PairSheetContentState();
@@ -42,7 +49,7 @@ class _PairSheetContentState extends State<_PairSheetContent> {
     _roomCtrl = TextEditingController(text: widget.existing?.roomCode ?? '');
     _keyCtrl = TextEditingController(text: widget.existing?.key ?? '');
     _relayCtrl = TextEditingController(
-      text: widget.existing?.relayUrl ?? 'ws://192.168.1.10:8443',
+      text: widget.existing?.relayUrl ?? 'wss://airdraft-relay.onrender.com',
     );
     _hostCtrl = TextEditingController(
       text: widget.existing?.hostName ?? 'My Mac',
@@ -119,22 +126,26 @@ class _PairSheetContentState extends State<_PairSheetContent> {
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     final safeBottom = MediaQuery.paddingOf(context).bottom;
 
-    return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
-      child: ClipRRect(
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-          child: Container(
-            padding: EdgeInsets.fromLTRB(20, 12, 20, 20 + safeBottom),
-            decoration: BoxDecoration(
-              color: c.surface.withValues(alpha: 0.94),
-              borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(28),
-              ),
-              border: Border(top: BorderSide(color: c.hairline, width: 1)),
+    return RepaintBoundary(
+      child: Padding(
+        padding: EdgeInsets.only(bottom: bottomInset),
+        child: Container(
+          padding: EdgeInsets.fromLTRB(20, 12, 20, 20 + safeBottom),
+          decoration: BoxDecoration(
+            color: c.surface,
+            borderRadius: const BorderRadius.vertical(
+              top: Radius.circular(28),
             ),
-            child: SingleChildScrollView(
+            border: Border(top: BorderSide(color: c.hairline, width: 1)),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.18),
+                blurRadius: 32,
+                offset: const Offset(0, -6),
+              ),
+            ],
+          ),
+          child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -194,9 +205,50 @@ class _PairSheetContentState extends State<_PairSheetContent> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    'Run `airdraft pair` on your Mac and scan the QR with your camera, or enter the pairing credentials below.',
+                    'Scan the QR shown by `airdraft pair`, or edit connection settings manually.',
                     style: Theme.of(context).textTheme.bodyMedium,
                   ),
+                  if (widget.onScanQr != null) ...[
+                    const SizedBox(height: 16),
+                    FluidPressable(
+                      onTap: () async {
+                        final scanned = await widget.onScanQr!();
+                        if (scanned != null && context.mounted) {
+                          Navigator.of(context).pop();
+                        }
+                      },
+                      child: Container(
+                        width: double.infinity,
+                        height: 48,
+                        decoration: BoxDecoration(
+                          color: c.accent.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: c.accent.withValues(alpha: 0.25),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.qr_code_scanner_rounded,
+                              size: 18,
+                              color: c.accent,
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              'Scan QR Code',
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                                color: c.accent,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 18),
                   _LabeledInput(
                     label: 'Room Code',
@@ -265,7 +317,6 @@ class _PairSheetContentState extends State<_PairSheetContent> {
             ),
           ),
         ),
-      ),
     );
   }
 }

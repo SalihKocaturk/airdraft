@@ -1,7 +1,10 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'package:airdraft_app/main.dart';
+import 'package:airdraft_app/screens/onboarding_screen.dart';
 import 'package:airdraft_app/services/airdraft_bridge.dart';
+import 'package:airdraft_app/theme/airdraft_theme.dart';
 
 void main() {
   testWidgets('Airdraft home renders Tunnel and Builds controls', (
@@ -14,6 +17,24 @@ void main() {
     expect(find.text('Tunnel'), findsOneWidget);
     expect(find.text('Builds'), findsOneWidget);
     expect(find.text('No Computer Paired'), findsOneWidget);
+  });
+
+  testWidgets('OnboardingScreen renders guided mode selection step', (
+    WidgetTester tester,
+  ) async {
+    final ctrl = AirdraftBridgeController();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AirdraftTheme.build(Brightness.light),
+        home: OnboardingScreen(controller: ctrl, onFinished: () {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Welcome to Airdraft'), findsOneWidget);
+    expect(find.text('Developer'), findsOneWidget);
+    expect(find.text('Tester / Client'), findsOneWidget);
+    expect(find.text('Step 1 of 4'), findsOneWidget);
   });
 
   test('PairingConfig parses airdraft://pair URI cleanly', () {

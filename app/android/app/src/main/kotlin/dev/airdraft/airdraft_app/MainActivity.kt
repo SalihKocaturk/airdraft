@@ -1,11 +1,18 @@
 package dev.airdraft.airdraft_app
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -37,17 +44,20 @@ class MainActivity : FlutterActivity() {
                     }
                     // Start lightweight mDNS port probe while UI is visible
                     previewDiscoverer?.stop()
-                    previewDiscoverer = AdbPortDiscoverer(this@MainActivity) { port, lanIp ->
-                        mainHandler.post {
-                            eventSink?.success(
-                                mapOf(
-                                    "type" to "adb_probe",
-                                    "adbPort" to port,
-                                    "lanIp" to (lanIp ?: "")
+                    previewDiscoverer = AdbPortDiscoverer(
+                        context = this@MainActivity,
+                        onPortFound = { port, lanIp ->
+                            mainHandler.post {
+                                eventSink?.success(
+                                    mapOf(
+                                        "type" to "adb_probe",
+                                        "adbPort" to port,
+                                        "lanIp" to (lanIp ?: "")
+                                    )
                                 )
-                            )
+                            }
                         }
-                    }.also { it.start() }
+                    ).also { it.start() }
                 }
 
                 override fun onCancel(arguments: Any?) {
@@ -107,9 +117,22 @@ class MainActivity : FlutterActivity() {
                                 "deviceName" to "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
                                 "androidVersion" to (Build.VERSION.RELEASE ?: "Android"),
                                 "lanIp" to (AdbPortDiscoverer.getLocalWifiIpv4() ?: ""),
-                                "canInstallPackages" to packageManager.canRequestPackageInstalls()
+                                "canInstallPackages" to packageManager.canRequestPackageInstalls(),
+                                "onboardingDone" to getSharedPreferences("airdraft_pairing", MODE_PRIVATE)
+                                    .getBoolean("onboardingDone", false),
+                                "adbPaired" to getSharedPreferences("airdraft_pairing", MODE_PRIVATE)
+                                    .getBoolean("adbPaired", false)
                             )
                         )
+                    }
+                    "setOnboardingDone" -> {
+                        val done = call.argument<Boolean>("done") ?: true
+                        val adbPaired = call.argument<Boolean>("adbPaired")
+                        val editor = getSharedPreferences("airdraft_pairing", MODE_PRIVATE).edit()
+                            .putBoolean("onboardingDone", done)
+                        if (adbPaired != null) editor.putBoolean("adbPaired", adbPaired)
+                        editor.apply()
+                        result.success(true)
                     }
                     "openWirelessDebugging" -> {
                         try {
@@ -118,6 +141,32 @@ class MainActivity : FlutterActivity() {
                             startActivity(Intent(Settings.ACTION_SETTINGS))
                         }
                         result.success(true)
+                    }
+                    "startAutoAdbPair" -> {
+                        if (Build.VERSION.SDK_INT >= 33 &&
+                            ContextCompat.checkSelfPermission(
+                                this,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            ActivityCompat.requestPermissions(
+                                this,
+                                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                                9001
+                            )
+                            result.success("needs_notification_permission")
+                        } else {
+                            val svc = Intent(this, AirdraftTunnelService::class.java).apply {
+                                action = AirdraftTunnelService.ACTION_START_ADB_PAIR_WATCH
+                            }
+                            startService(svc)
+                            try {
+                                startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                            } catch (_: Exception) {
+                                startActivity(Intent(Settings.ACTION_SETTINGS))
+                            }
+                            result.success("started")
+                        }
                     }
                     "openInstallPermission" -> {
                         val intent = Intent(
@@ -154,6 +203,23 @@ class MainActivity : FlutterActivity() {
                                 )
                             )
                         }
+                    }
+                    "scanQrCode" -> {
+                        val options = GmsBarcodeScannerOptions.Builder()
+                            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                            .enableAutoZoom()
+                            .build()
+                        val scanner = GmsBarcodeScanning.getClient(this, options)
+                        scanner.startScan()
+                            .addOnSuccessListener { barcode ->
+                                result.success(barcode.rawValue)
+                            }
+                            .addOnCanceledListener {
+                                result.success(null)
+                            }
+                            .addOnFailureListener { e ->
+                                result.error("SCAN_ERROR", e.message ?: "QR scan failed", null)
+                            }
                     }
                     else -> result.notImplemented()
                 }

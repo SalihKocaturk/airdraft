@@ -21,7 +21,7 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 )
 
-const defaultRelayURL = "ws://127.0.0.1:8443"
+const defaultRelayURL = "wss://airdraft-relay.onrender.com"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -70,7 +70,7 @@ Usage:
   airdraft devices                                   List paired Android devices
 
 Environment:
-  AIRDRAFT_RELAY   Default relay URL (default: ws://127.0.0.1:8443)`)
+  AIRDRAFT_RELAY   Default relay URL (default: wss://airdraft-relay.onrender.com)`)
 }
 
 func resolveRelayURL(flagVal string) string {
@@ -186,9 +186,27 @@ func cmdPair(args []string) error {
 		return err
 	}
 
-	fmt.Printf("\nPaired with %s (Android %s)!\n", saved.Name, saved.AndroidVersion)
-	fmt.Printf("Run `airdraft connect` or `airdraft run` anytime — zero cables needed.\n")
-	return nil
+	fmt.Printf("\n✓ Paired with %s (Android %s)!\n", saved.Name, saved.AndroidVersion)
+	fmt.Println("  Waiting for optional 1-Time Live Debug setup on your phone...")
+	fmt.Println("  (Press Ctrl+C now if you only need Tester/Push mode or already paired Wireless Debugging.)")
+
+	// Stay connected so Step 3 of the phone's onboarding wizard can auto-run `adb pair`
+	// without needing a second CLI command.
+	for {
+		select {
+		case res := <-sess.pairResCh:
+			if res.OK {
+				fmt.Println("\n✓ All set! Run `airdraft run` or `airdraft push` anytime — zero cables needed.")
+				return nil
+			}
+		case <-ctx.Done():
+			fmt.Println("\nSaved pairing! Run `airdraft run` or `airdraft push` anytime.")
+			return nil
+		case <-sess.closedCh:
+			fmt.Println("\nSaved pairing! Run `airdraft run` or `airdraft push` anytime.")
+			return nil
+		}
+	}
 }
 
 func cmdConnect(args []string) error {
@@ -240,8 +258,16 @@ func cmdConnect(args []string) error {
 	defer ln.Close()
 
 	target := fmt.Sprintf("127.0.0.1:%d", *localPort)
-	_ = runADB("connect", target)
-	defer func() { _ = runADB("disconnect", target) }()
+	if sess.adbPort.Load() == 0 {
+		fmt.Println("Warning: phone has not detected a Wireless ADB port yet.")
+		fmt.Println("  -> Enable Wireless Debugging on your phone, or tap 'ADB Port' in the Airdraft app to set it manually.")
+	}
+	if out, err := runADBOutput("connect", target); err != nil {
+		fmt.Printf("  ADB connect warning: %v\n", err)
+	} else {
+		fmt.Printf("  ADB: %s\n", out)
+	}
+	defer func() { _, _ = runADBOutput("disconnect", target) }()
 
 	fmt.Printf("\n  Connected : %s\n", dev.Name)
 	fmt.Printf("  Transport : %s (AES-256-GCM E2EE)\n", sess.mode)
@@ -305,10 +331,57 @@ func cmdRun(args []string) error {
 	defer ln.Close()
 
 	target := fmt.Sprintf("127.0.0.1:%d", *localPort)
-	_ = runADB("connect", target)
-	defer func() { _ = runADB("disconnect", target) }()
+	adbConnected := false
+	if sess.adbPort.Load() > 0 {
+		if out, err := runADBOutput("connect", target); err == nil &&
+			strings.Contains(strings.ToLower(out), "connected to") {
+			fmt.Printf("  ADB: %s\n", out)
+			adbConnected = true
+		} else {
+			fmt.Printf("  ADB: %s\n", out)
+		}
+	}
 
-	fmt.Printf("Tunnel ready (%s) -> launching flutter run -d %s\n\n", sess.mode, target)
+	if !adbConnected {
+		fmt.Println("\n  1-Time Wireless Debugging setup needed on your phone:")
+		fmt.Println("  1. Open Airdraft on your phone -> tap 'Setup Live Debug'")
+		fmt.Println("  2. Tap 'Pair device with pairing code' in Android Wireless Debugging")
+		fmt.Println("  3. Enter the 6-digit code in the Airdraft notification — pairing happens automatically!")
+		fmt.Println("\n  Waiting for automatic pairing... (Ctrl+C to cancel)")
+
+	waitPairLoop:
+		for {
+			select {
+			case res := <-sess.pairResCh:
+				if res.OK {
+					time.Sleep(1200 * time.Millisecond)
+					if out, err := runADBOutput("connect", target); err == nil &&
+						strings.Contains(strings.ToLower(out), "connected to") {
+						fmt.Printf("  ADB: %s\n", out)
+						adbConnected = true
+						break waitPairLoop
+					} else {
+						fmt.Printf("  ADB connect after pair: %s — retrying...\n", out)
+						time.Sleep(1500 * time.Millisecond)
+						if out2, err2 := runADBOutput("connect", target); err2 == nil &&
+							strings.Contains(strings.ToLower(out2), "connected to") {
+							fmt.Printf("  ADB: %s\n", out2)
+							adbConnected = true
+							break waitPairLoop
+						}
+					}
+				}
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-sess.closedCh:
+				return errors.New("tunnel closed while waiting for pairing")
+			}
+		}
+	}
+	defer func() { _, _ = runADBOutput("disconnect", target) }()
+
+	time.Sleep(600 * time.Millisecond)
+	fmt.Printf("Tunnel ready (%s, remote ADB port %d) -> launching flutter run -d %s\n\n", sess.mode, sess.adbPort.Load(), target)
 	flutterBin := findFlutterBin()
 	cmdArgs := append([]string{"run", "-d", target}, flutterArgs...)
 	c := exec.CommandContext(ctx, flutterBin, cmdArgs...)
@@ -425,7 +498,7 @@ func findFlutterBin() string {
 	return "flutter"
 }
 
-func runADB(args ...string) error {
+func runADBOutput(args ...string) (string, error) {
 	adbBin := "adb"
 	if p, err := exec.LookPath("adb"); err == nil {
 		adbBin = p
@@ -437,8 +510,9 @@ func runADB(args ...string) error {
 		}
 	}
 	out, err := exec.Command(adbBin, args...).CombinedOutput()
+	trimmed := strings.TrimSpace(string(out))
 	if err != nil {
-		return fmt.Errorf("adb %v failed: %s (%w)", args, strings.TrimSpace(string(out)), err)
+		return trimmed, fmt.Errorf("adb %v failed: %s (%w)", args, trimmed, err)
 	}
-	return nil
+	return trimmed, nil
 }

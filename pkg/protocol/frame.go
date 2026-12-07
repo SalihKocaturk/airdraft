@@ -21,6 +21,8 @@ const (
 	FramePushChunk     FrameType = 0x21
 	FramePushAck       FrameType = 0x22
 	FrameADBPortUpdate FrameType = 0x30
+	FrameADBPairReq    FrameType = 0x31
+	FrameADBPairResult FrameType = 0x32
 )
 
 const HeaderSize = 5
@@ -106,6 +108,19 @@ type PushAckPayload struct {
 type ADBPortUpdatePayload struct {
 	Port  int    `json:"port"`
 	LANIP string `json:"lanIp,omitempty"`
+}
+
+// ADBPairRequestPayload is sent by Android when the user enters the 6-digit Wireless Debugging
+// pairing code into Airdraft's notification; the CLI tunnels `adb pair` automatically.
+type ADBPairRequestPayload struct {
+	PairPort int    `json:"pairPort"`
+	Code     string `json:"code"`
+}
+
+// ADBPairResultPayload reports the outcome of automatic `adb pair` back to the Android app.
+type ADBPairResultPayload struct {
+	OK      bool   `json:"ok"`
+	Message string `json:"message"`
 }
 
 // PairingURI is the payload embedded in the QR code displayed by `airdraft pair`.

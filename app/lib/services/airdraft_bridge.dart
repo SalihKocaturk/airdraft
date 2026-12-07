@@ -147,9 +147,15 @@ class AirdraftBridgeController extends ChangeNotifier {
   int bytesIn = 0;
   int bytesOut = 0;
   bool canInstallPackages = false;
+  bool onboardingDone = true;
+  bool adbPaired = false;
+  bool initialized = false;
 
   IncomingBuildProgress? activePush;
   List<BuildRecord> builds = [];
+  String? pairNotice;
+  bool isWakingRelay = false;
+  Timer? _wakeTimer;
 
   bool get isConnected => status == 'connected';
   bool get isTunnelRunning =>
@@ -159,6 +165,8 @@ class AirdraftBridgeController extends ChangeNotifier {
     await refreshDeviceInfo();
     await loadSavedPairing();
     await refreshBuildHistory();
+    initialized = true;
+    notifyListeners();
 
     _sub = _events.receiveBroadcastStream().listen(
       _onNativeEvent,
@@ -173,6 +181,11 @@ class AirdraftBridgeController extends ChangeNotifier {
       case 'state':
         final prevStatus = status;
         status = (raw['status'] ?? 'disconnected').toString();
+        if (status == 'connecting') {
+          _startWakeTimer();
+        } else {
+          _clearWakeTimer();
+        }
         errorMessage = raw['error']?.toString();
         activeAdbPort = (raw['adbPort'] as num?)?.toInt() ?? activeAdbPort;
         discoveredAdbPort =
@@ -227,6 +240,19 @@ class AirdraftBridgeController extends ChangeNotifier {
         if (parsed != null) {
           saveAndConnect(parsed);
         }
+      case 'adb_pair_result':
+        final ok = raw['ok'] == true;
+        final msg = (raw['message'] ?? '').toString();
+        if (ok) {
+          HapticFeedback.mediumImpact();
+          adbPaired = true;
+          setOnboardingDone(onboardingDone, adbPaired: true);
+          pairNotice = 'Wireless Debugging paired! Run `airdraft run` anytime.';
+          errorMessage = null;
+        } else {
+          errorMessage = 'Auto-pair failed: $msg';
+        }
+        notifyListeners();
     }
   }
 
@@ -238,8 +264,22 @@ class AirdraftBridgeController extends ChangeNotifier {
         androidVersion = (res['androidVersion'] ?? '').toString();
         lanIp = (res['lanIp'] ?? '').toString();
         canInstallPackages = res['canInstallPackages'] == true;
+        onboardingDone = res['onboardingDone'] == true;
+        adbPaired = res['adbPaired'] == true;
         notifyListeners();
       }
+    } catch (_) {}
+  }
+
+  Future<void> setOnboardingDone(bool done, {bool? adbPaired}) async {
+    onboardingDone = done;
+    if (adbPaired != null) this.adbPaired = adbPaired;
+    notifyListeners();
+    try {
+      await _method.invokeMethod('setOnboardingDone', {
+        'done': done,
+        'adbPaired': ?adbPaired,
+      });
     } catch (_) {}
   }
 
@@ -302,11 +342,28 @@ class AirdraftBridgeController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _startWakeTimer() {
+    if (_wakeTimer != null) return;
+    _wakeTimer = Timer(const Duration(milliseconds: 2500), () {
+      if (status == 'connecting') {
+        isWakingRelay = true;
+        notifyListeners();
+      }
+    });
+  }
+
+  void _clearWakeTimer() {
+    _wakeTimer?.cancel();
+    _wakeTimer = null;
+    isWakingRelay = false;
+  }
+
   Future<void> connect() async {
     final cfg = pairing;
     if (cfg == null) return;
     errorMessage = null;
     status = 'connecting';
+    _startWakeTimer();
     notifyListeners();
     try {
       await _method.invokeMethod('connect', {
@@ -324,6 +381,7 @@ class AirdraftBridgeController extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
+    _clearWakeTimer();
     try {
       await _method.invokeMethod('disconnect');
     } catch (_) {}
@@ -357,14 +415,58 @@ class AirdraftBridgeController extends ChangeNotifier {
     } catch (_) {}
   }
 
+  /// Launches Shizuku-style 1-time automatic Wireless Debugging pairing:
+  /// watches `_adb-tls-pairing._tcp`, opens Developer Options, and pops a
+  /// notification with inline 6-digit code input that triggers `adb pair` on Mac.
+  Future<void> startAutoAdbPair() async {
+    pairNotice = null;
+    errorMessage = null;
+    try {
+      final res = await _method.invokeMethod<String>('startAutoAdbPair');
+      if (res == 'needs_notification_permission') {
+        pairNotice = 'Allow notifications, then tap Setup Live Debug again.';
+      } else {
+        pairNotice =
+            'Open Wireless Debugging -> Pair with pairing code, then enter the 6-digit code in the Airdraft notification.';
+      }
+      notifyListeners();
+    } catch (e) {
+      errorMessage = e.toString();
+      notifyListeners();
+    }
+  }
+
   Future<void> openInstallPermission() async {
     try {
       await _method.invokeMethod('openInstallPermission');
     } catch (_) {}
   }
 
+  /// Opens Google's native hardware-accelerated QR code scanner (with auto-zoom)
+  /// and automatically saves & connects when an `airdraft://pair` QR is scanned.
+  Future<PairingConfig?> scanQrAndPair() async {
+    try {
+      final raw = await _method.invokeMethod<String>('scanQrCode');
+      if (raw == null || raw.trim().isEmpty) return null;
+      final parsed = PairingConfig.tryParseUri(raw);
+      if (parsed != null) {
+        HapticFeedback.mediumImpact();
+        await saveAndConnect(parsed);
+        return parsed;
+      }
+      errorMessage = 'QR code is not a valid Airdraft pairing code.';
+      notifyListeners();
+      return null;
+    } on PlatformException catch (e) {
+      errorMessage = e.message ?? 'Could not open QR scanner.';
+      notifyListeners();
+      return null;
+    }
+  }
+
   @override
   void dispose() {
+    _clearWakeTimer();
     _sub?.cancel();
     super.dispose();
   }

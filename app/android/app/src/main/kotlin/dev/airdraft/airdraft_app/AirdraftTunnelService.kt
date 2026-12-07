@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.RemoteInput
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -52,13 +53,23 @@ class AirdraftTunnelService : Service() {
     private var discoverer: AdbPortDiscoverer? = null
 
     private val tcpStreams = ConcurrentHashMap<Int, Socket>()
+    private val streamWriters = ConcurrentHashMap<Int, java.util.concurrent.ExecutorService>()
     private val activePushes = ConcurrentHashMap<Int, IncomingPush>()
 
     @Volatile private var currentAdbPort: Int = 0
+    @Volatile private var currentAdbHost: String? = null
+    @Volatile private var currentPairingPort: Int = 0
+    @Volatile private var currentPairingHost: String? = null
     @Volatile private var manualAdbPort: Int = 0
     @Volatile private var roomCode: String = ""
     @Volatile private var hostName: String = ""
+    @Volatile private var lastRelayUrl: String = ""
+    @Volatile private var lastEncodedKey: String = ""
+    @Volatile private var userDisconnected: Boolean = false
+    @Volatile private var reconnectAttempt: Int = 0
     @Volatile private var status: String = "disconnected"
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var reconnectRunnable: Runnable? = null
     @Volatile private var bytesIn: Long = 0
     @Volatile private var bytesOut: Long = 0
 
@@ -80,17 +91,28 @@ class AirdraftTunnelService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        discoverer = AdbPortDiscoverer(this) { port, lanIp ->
-            currentAdbPort = port
-            emitState()
-            sendAdbPortUpdate(port, lanIp)
-        }
+        discoverer = AdbPortDiscoverer(
+            context = this,
+            onPortFound = { port, lanIp ->
+                currentAdbPort = port
+                if (!lanIp.isNullOrBlank()) currentAdbHost = lanIp
+                emitState()
+                sendAdbPortUpdate(port, lanIp)
+            },
+            onPairingPortFound = { pairPort, host ->
+                currentPairingPort = pairPort
+                if (!host.isNullOrBlank()) currentPairingHost = host
+                showPairingCodeInputNotification(pairPort)
+            }
+        )
         discoverer?.start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_DISCONNECT -> {
+                userDisconnected = true
+                cancelReconnect()
                 disconnectInternal()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -105,6 +127,30 @@ class AirdraftTunnelService : Service() {
                 emitState()
                 return START_STICKY
             }
+            ACTION_START_ADB_PAIR_WATCH -> {
+                discoverer?.startPairingDiscovery()
+                showPairingSearchingNotification()
+                return START_STICKY
+            }
+            ACTION_SUBMIT_PAIR_CODE -> {
+                val bundle = RemoteInput.getResultsFromIntent(intent)
+                val code = bundle?.getCharSequence(KEY_PAIR_CODE)?.toString()?.trim() ?: ""
+                val port = currentPairingPort
+                if (code.length >= 6 && port > 0) {
+                    showPairingStatusNotification("Pairing with $hostName...", ongoing = true)
+                    val req = JSONObject().apply {
+                        put("pairPort", port)
+                        put("code", code)
+                    }
+                    sendFrame(FRAME_ADB_PAIR_REQ, 0, req.toString().toByteArray(Charsets.UTF_8))
+                } else {
+                    showPairingStatusNotification(
+                        "Pairing port or 6-digit code missing — open 'Pair device with pairing code' again.",
+                        ongoing = false
+                    )
+                }
+                return START_STICKY
+            }
             ACTION_CONNECT -> {
                 val relay = intent.getStringExtra(EXTRA_RELAY_URL) ?: return START_NOT_STICKY
                 val room = intent.getStringExtra(EXTRA_ROOM_CODE) ?: return START_NOT_STICKY
@@ -115,6 +161,11 @@ class AirdraftTunnelService : Service() {
 
                 roomCode = room
                 hostName = host
+                lastRelayUrl = relay
+                lastEncodedKey = key
+                userDisconnected = false
+                reconnectAttempt = 0
+                cancelReconnect()
                 startForeground(NOTIF_ID, buildNotification("Connecting to $host..."))
                 connectWebSocket(relay, room, key)
             }
@@ -123,10 +174,36 @@ class AirdraftTunnelService : Service() {
     }
 
     override fun onDestroy() {
+        userDisconnected = true
+        cancelReconnect()
         disconnectInternal()
         discoverer?.stop()
         ioExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun cancelReconnect() {
+        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        reconnectRunnable = null
+    }
+
+    private fun scheduleReconnect() {
+        if (userDisconnected || lastRelayUrl.isBlank() || roomCode.isBlank() || lastEncodedKey.isBlank()) {
+            return
+        }
+        cancelReconnect()
+        val delayMs = minOf(3000L * (1 shl minOf(reconnectAttempt, 3)), 20000L)
+        reconnectAttempt++
+        status = "connecting"
+        updateNotification("Waking relay & reconnecting...")
+        emitState()
+        val r = Runnable {
+            if (!userDisconnected) {
+                connectWebSocket(lastRelayUrl, roomCode, lastEncodedKey)
+            }
+        }
+        reconnectRunnable = r
+        mainHandler.postDelayed(r, delayMs)
     }
 
     private fun effectiveAdbPort(): Int = if (manualAdbPort > 0) manualAdbPort else currentAdbPort
@@ -151,6 +228,7 @@ class AirdraftTunnelService : Service() {
 
         webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
+                reconnectAttempt = 0
                 status = "waiting_peer"
                 updateNotification("Waiting for $hostName...")
                 emitState()
@@ -193,16 +271,24 @@ class AirdraftTunnelService : Service() {
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                status = "error"
                 closeAllStreams()
-                updateNotification("Disconnected • Tap to reopen")
-                emitState(error = t.message ?: "Connection failed")
+                if (!userDisconnected && reconnectAttempt < 6) {
+                    scheduleReconnect()
+                } else {
+                    status = "error"
+                    updateNotification("Disconnected • Tap to reopen")
+                    emitState(error = t.message ?: "Connection failed")
+                }
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                status = "disconnected"
                 closeAllStreams()
-                emitState()
+                if (!userDisconnected && code != 1000) {
+                    scheduleReconnect()
+                } else {
+                    status = "disconnected"
+                    emitState()
+                }
             }
         })
     }
@@ -225,7 +311,8 @@ class AirdraftTunnelService : Service() {
             FRAME_TCP_OPEN -> handleTcpOpen(streamId, payload)
             FRAME_TCP_DATA -> {
                 val sock = tcpStreams[streamId] ?: return
-                ioExecutor.execute {
+                val writer = streamWriters[streamId] ?: return
+                writer.execute {
                     try {
                         sock.getOutputStream().write(payload)
                         sock.getOutputStream().flush()
@@ -237,16 +324,44 @@ class AirdraftTunnelService : Service() {
             FRAME_TCP_CLOSE -> closeStream(streamId, false)
             FRAME_PUSH_START -> handlePushStart(streamId, payload)
             FRAME_PUSH_CHUNK -> handlePushChunk(streamId, payload)
+            FRAME_ADB_PAIR_RESULT -> {
+                try {
+                    val obj = JSONObject(String(payload, Charsets.UTF_8))
+                    val ok = obj.optBoolean("ok", false)
+                    val msg = obj.optString("message", if (ok) "Paired!" else "Pairing failed")
+                    if (ok) {
+                        discoverer?.stopPairingDiscovery()
+                        showPairingStatusNotification("Paired! Live Debug is ready.", ongoing = false)
+                    } else {
+                        showPairingStatusNotification("Pairing failed: $msg", ongoing = false)
+                    }
+                    AirdraftBridgeBus.emit(
+                        mapOf(
+                            "type" to "adb_pair_result",
+                            "ok" to ok,
+                            "message" to msg
+                        )
+                    )
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
     private fun handleTcpOpen(streamId: Int, payload: ByteArray) {
         ioExecutor.execute {
             var targetPort = effectiveAdbPort()
+            var isPairTarget = false
             try {
                 val req = JSONObject(String(payload, Charsets.UTF_8))
+                val target = req.optString("target", "adb")
                 val requested = req.optInt("port", 0)
-                if (requested > 0 && targetPort == 0) targetPort = requested
+                if (target == "pair" || target == "custom") {
+                    isPairTarget = true
+                    if (requested > 0) targetPort = requested
+                } else if (requested > 0 && targetPort == 0) {
+                    targetPort = requested
+                }
             } catch (_: Exception) {
             }
 
@@ -260,9 +375,34 @@ class AirdraftTunnelService : Service() {
             }
 
             try {
-                val socket = Socket("127.0.0.1", targetPort)
-                socket.tcpNoDelay = true
+                // On Samsung/Android 11+, Wireless Debugging often binds to wlan0 IP instead of loopback.
+                val candidates = linkedSetOf<String>()
+                if (isPairTarget) {
+                    currentPairingHost?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+                }
+                currentAdbHost?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+                AdbPortDiscoverer.getLocalWifiIpv4()?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+                candidates.add("127.0.0.1")
+
+                var socket: Socket? = null
+                var lastErr: Exception? = null
+                for (host in candidates) {
+                    try {
+                        val s = Socket()
+                        s.connect(java.net.InetSocketAddress(host, targetPort), 3000)
+                        s.tcpNoDelay = true
+                        socket = s
+                        break
+                    } catch (e: Exception) {
+                        lastErr = e
+                    }
+                }
+                if (socket == null) {
+                    throw lastErr ?: Exception("Could not connect to local ADB port $targetPort")
+                }
+
                 tcpStreams[streamId] = socket
+                streamWriters[streamId] = Executors.newSingleThreadExecutor()
                 sendFrame(FRAME_TCP_OPEN_OK, streamId, ByteArray(0))
                 emitState()
 
@@ -404,6 +544,7 @@ class AirdraftTunnelService : Service() {
     }
 
     private fun closeStream(streamId: Int, notifyPeer: Boolean) {
+        streamWriters.remove(streamId)?.shutdownNow()
         val sock = tcpStreams.remove(streamId)
         if (sock != null) {
             try { sock.close() } catch (_: Exception) {}
@@ -443,15 +584,77 @@ class AirdraftTunnelService : Service() {
     }
 
     private fun createNotificationChannel() {
-        val channel = NotificationChannel(
+        val nm = getSystemService(NotificationManager::class.java)
+        val tunnelChannel = NotificationChannel(
             CHANNEL_ID,
             "Airdraft Live Tunnel",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
             description = "Keeps your encrypted wireless debugging & build push tunnel active"
         }
+        val pairChannel = NotificationChannel(
+            PAIR_CHANNEL_ID,
+            "Wireless Debugging Pairing",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Enter the 6-digit Wireless Debugging pairing code directly from the notification"
+        }
+        nm.createNotificationChannel(tunnelChannel)
+        nm.createNotificationChannel(pairChannel)
+    }
+
+    private fun showPairingSearchingNotification() {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(channel)
+        val notif = Notification.Builder(this, PAIR_CHANNEL_ID)
+            .setContentTitle("Airdraft • Setup Live Debug")
+            .setContentText("Tap 'Pair device with pairing code' in Wireless Debugging...")
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setOngoing(true)
+            .build()
+        nm.notify(PAIR_NOTIF_ID, notif)
+    }
+
+    private fun showPairingCodeInputNotification(pairPort: Int) {
+        val nm = getSystemService(NotificationManager::class.java)
+        val remoteInput = RemoteInput.Builder(KEY_PAIR_CODE)
+            .setLabel("6-digit pairing code")
+            .build()
+
+        val replyIntent = Intent(this, AirdraftTunnelService::class.java).apply {
+            action = ACTION_SUBMIT_PAIR_CODE
+        }
+        // FLAG_MUTABLE is required on Android 12+ so RemoteInput delivers the user's typed code
+        val replyPending = PendingIntent.getService(
+            this,
+            2,
+            replyIntent,
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val action = Notification.Action.Builder(null, "Enter Code", replyPending)
+            .addRemoteInput(remoteInput)
+            .build()
+
+        val notif = Notification.Builder(this, PAIR_CHANNEL_ID)
+            .setContentTitle("Pairing screen detected (:$pairPort)")
+            .setContentText("Tap 'Enter Code' and type the 6-digit code shown on screen")
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .addAction(action)
+            .setOngoing(true)
+            .build()
+        nm.notify(PAIR_NOTIF_ID, notif)
+    }
+
+    private fun showPairingStatusNotification(message: String, ongoing: Boolean) {
+        val nm = getSystemService(NotificationManager::class.java)
+        val notif = Notification.Builder(this, PAIR_CHANNEL_ID)
+            .setContentTitle("Airdraft • Live Debug")
+            .setContentText(message)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setOngoing(ongoing)
+            .setAutoCancel(!ongoing)
+            .build()
+        nm.notify(PAIR_NOTIF_ID, notif)
     }
 
     private fun buildNotification(subtitle: String): Notification {
@@ -490,6 +693,8 @@ class AirdraftTunnelService : Service() {
         const val ACTION_CONNECT = "dev.airdraft.ACTION_CONNECT"
         const val ACTION_DISCONNECT = "dev.airdraft.ACTION_DISCONNECT"
         const val ACTION_SET_MANUAL_PORT = "dev.airdraft.ACTION_SET_MANUAL_PORT"
+        const val ACTION_START_ADB_PAIR_WATCH = "dev.airdraft.ACTION_START_ADB_PAIR_WATCH"
+        const val ACTION_SUBMIT_PAIR_CODE = "dev.airdraft.ACTION_SUBMIT_PAIR_CODE"
 
         const val EXTRA_RELAY_URL = "relayUrl"
         const val EXTRA_ROOM_CODE = "roomCode"
@@ -497,8 +702,11 @@ class AirdraftTunnelService : Service() {
         const val EXTRA_HOST_NAME = "hostName"
         const val EXTRA_ADB_PORT = "adbPort"
 
+        private const val KEY_PAIR_CODE = "airdraft_pair_code"
         private const val CHANNEL_ID = "airdraft_tunnel_channel"
+        private const val PAIR_CHANNEL_ID = "airdraft_pairing_channel"
         private const val NOTIF_ID = 4747
+        private const val PAIR_NOTIF_ID = 4748
 
         private const val FRAME_HELLO = 0x01
         private const val FRAME_PING = 0x02
@@ -511,6 +719,8 @@ class AirdraftTunnelService : Service() {
         private const val FRAME_PUSH_CHUNK = 0x21
         private const val FRAME_PUSH_ACK = 0x22
         private const val FRAME_ADB_PORT_UPDATE = 0x30
+        private const val FRAME_ADB_PAIR_REQ = 0x31
+        private const val FRAME_ADB_PAIR_RESULT = 0x32
 
         fun saveBuildRecord(context: Context, push: IncomingPush, sha256: String) {
             val prefs = context.getSharedPreferences("airdraft_builds", Context.MODE_PRIVATE)

@@ -45,6 +45,7 @@ type Session struct {
 	streams      map[uint32]*tcpStream
 
 	pushAckCh chan protocol.PushAckPayload
+	pairResCh chan protocol.ADBPairResultPayload
 	helloCh   chan protocol.HelloPayload
 	readyCh   chan struct{}
 	readyOnce sync.Once
@@ -88,7 +89,22 @@ func DialSession(ctx context.Context, dev PairedDevice) (*Session, error) {
 		token := crypto.RoomToken(dev.RoomCode, dev.Key)
 		wsURL := fmt.Sprintf("%s/v1/room/%s?role=host", relayBase, token)
 		dialer := websocket.Dialer{HandshakeTimeout: 45 * time.Second}
+
+		// Show a calm cold-start notice only if the relay takes >2.5s to wake up.
+		wakeDone := make(chan struct{})
+		go func() {
+			t := time.NewTimer(2500 * time.Millisecond)
+			defer t.Stop()
+			select {
+			case <-t.C:
+				fmt.Println("  Waking cloud relay (~15-25s on first connect)...")
+			case <-wakeDone:
+			case <-ctx.Done():
+			}
+		}()
+
 		ws, _, err := dialer.DialContext(ctx, wsURL, nil)
+		close(wakeDone)
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect to relay (%s): %w", relayBase, err)
 		}
@@ -103,6 +119,7 @@ func DialSession(ctx context.Context, dev PairedDevice) (*Session, error) {
 		mode:      mode,
 		streams:   make(map[uint32]*tcpStream),
 		pushAckCh: make(chan protocol.PushAckPayload, 64),
+		pairResCh: make(chan protocol.ADBPairResultPayload, 4),
 		helloCh:   make(chan protocol.HelloPayload, 1),
 		readyCh:   make(chan struct{}),
 		closedCh:  make(chan struct{}),
@@ -306,6 +323,58 @@ func (s *Session) handleFrame(f protocol.Frame) {
 			default:
 			}
 		}
+	case protocol.FrameADBPairReq:
+		var req protocol.ADBPairRequestPayload
+		if err := json.Unmarshal(f.Payload, &req); err == nil && req.PairPort > 0 && req.Code != "" {
+			go s.handleAutoADBPair(req)
+		}
+	}
+}
+
+// handleAutoADBPair opens a temporary local TCP bridge to the phone's Wireless Debugging
+// pairing port and executes `adb pair` automatically over the E2EE tunnel.
+func (s *Session) handleAutoADBPair(req protocol.ADBPairRequestPayload) {
+	fmt.Printf("\n[airdraft] Received 6-digit Wireless Debugging code from phone — running automatic adb pair...\n")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		s.sendPairResult(false, "failed to open local pair proxy: "+err.Error())
+		return
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go s.bridgeTCPConnToTarget(conn, "pair", req.PairPort)
+		}
+	}()
+
+	addr := ln.Addr().String()
+	out, pairErr := runADBOutput("pair", addr, strings.TrimSpace(req.Code))
+	ok := pairErr == nil && strings.Contains(strings.ToLower(out), "successfully paired")
+	msg := out
+	if msg == "" && pairErr != nil {
+		msg = pairErr.Error()
+	}
+	if ok {
+		fmt.Printf("[airdraft] Wireless Debugging paired automatically! (%s)\n", msg)
+	} else {
+		fmt.Printf("[airdraft] Automatic adb pair failed: %s\n", msg)
+	}
+	s.sendPairResult(ok, msg)
+}
+
+func (s *Session) sendPairResult(ok bool, msg string) {
+	res := protocol.ADBPairResultPayload{OK: ok, Message: msg}
+	if f, err := protocol.NewJSONFrame(protocol.FrameADBPairResult, 0, res); err == nil {
+		_ = s.SendFrame(f)
+	}
+	select {
+	case s.pairResCh <- res:
+	default:
 	}
 }
 
@@ -347,6 +416,10 @@ func (s *Session) StartADBProxy(localPort int) (net.Listener, error) {
 }
 
 func (s *Session) bridgeTCPConn(conn net.Conn) {
+	s.bridgeTCPConnToTarget(conn, "adb", int(s.adbPort.Load()))
+}
+
+func (s *Session) bridgeTCPConnToTarget(conn net.Conn, target string, port int) {
 	id := s.nextStreamID.Add(1)
 	st := &tcpStream{
 		id:     id,
@@ -358,8 +431,8 @@ func (s *Session) bridgeTCPConn(conn net.Conn) {
 	s.streamsMu.Unlock()
 
 	openFrame, err := protocol.NewJSONFrame(protocol.FrameTCPOpen, id, protocol.TCPOpenPayload{
-		Target: "adb",
-		Port:   int(s.adbPort.Load()),
+		Target: target,
+		Port:   port,
 	})
 	if err != nil {
 		s.closeStream(id, false)
@@ -373,6 +446,7 @@ func (s *Session) bridgeTCPConn(conn net.Conn) {
 	select {
 	case err := <-st.openCh:
 		if err != nil {
+			fmt.Printf("[airdraft] phone refused ADB stream: %v\n", err)
 			s.closeStream(id, false)
 			return
 		}

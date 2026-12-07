@@ -1,7 +1,8 @@
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'screens/home_screen.dart';
+import 'screens/onboarding_screen.dart';
 import 'services/airdraft_bridge.dart';
 import 'theme/airdraft_theme.dart';
 
@@ -26,6 +27,7 @@ class AirdraftApp extends StatefulWidget {
 
 class _AirdraftAppState extends State<AirdraftApp> {
   final AirdraftBridgeController _controller = AirdraftBridgeController();
+  bool _forceOnboarding = false;
 
   @override
   void initState() {
@@ -47,7 +49,23 @@ class _AirdraftAppState extends State<AirdraftApp> {
       theme: AirdraftTheme.build(Brightness.light),
       darkTheme: AirdraftTheme.build(Brightness.dark),
       themeMode: ThemeMode.system,
-      home: HomeScreen(controller: _controller),
+      home: AnimatedBuilder(
+        animation: _controller,
+        builder: (context, _) {
+          final showOnboarding =
+              _forceOnboarding || (_controller.initialized && !_controller.onboardingDone);
+          if (showOnboarding) {
+            return OnboardingScreen(
+              controller: _controller,
+              onFinished: () => setState(() => _forceOnboarding = false),
+            );
+          }
+          return HomeScreen(
+            controller: _controller,
+            onOpenSetupGuide: () => setState(() => _forceOnboarding = true),
+          );
+        },
+      ),
     );
   }
 }
