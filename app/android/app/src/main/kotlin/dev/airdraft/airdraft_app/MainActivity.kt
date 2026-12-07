@@ -36,6 +36,10 @@ class MainActivity : FlutterActivity() {
                     AirdraftBridgeBus.listener = { payload ->
                         mainHandler.post { eventSink?.success(payload) }
                     }
+                    // Immediately sync live ForegroundService state when app reopens
+                    AirdraftBridgeBus.lastState?.let { latest ->
+                        mainHandler.post { eventSink?.success(latest) }
+                    }
                     pendingPairUri?.let { uri ->
                         pendingPairUri = null
                         mainHandler.post {

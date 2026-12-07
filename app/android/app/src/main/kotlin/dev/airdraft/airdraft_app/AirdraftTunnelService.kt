@@ -34,8 +34,13 @@ import java.util.concurrent.TimeUnit
 object AirdraftBridgeBus {
     @Volatile
     var listener: ((Map<String, Any?>) -> Unit)? = null
+    @Volatile
+    var lastState: Map<String, Any?>? = null
 
     fun emit(event: Map<String, Any?>) {
+        if (event["type"] == "state") {
+            lastState = event
+        }
         listener?.invoke(event)
     }
 }
@@ -239,6 +244,9 @@ class AirdraftTunnelService : Service() {
                     val ev = JSONObject(text)
                     when (ev.optString("type")) {
                         "peer_joined" -> {
+                            // Clear any stale streams from a previous host session & refresh Wireless ADB port
+                            closeAllStreams()
+                            discoverer?.start()
                             status = "connected"
                             updateNotification("Live tunnel active • $hostName")
                             sendHello()
@@ -398,6 +406,11 @@ class AirdraftTunnelService : Service() {
                     }
                 }
                 if (socket == null) {
+                    // Android may have rotated the Wireless Debugging port — trigger fresh mDNS probe immediately
+                    if (!isPairTarget) {
+                        currentAdbPort = 0
+                        discoverer?.start()
+                    }
                     throw lastErr ?: Exception("Could not connect to local ADB port $targetPort")
                 }
 

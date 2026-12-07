@@ -258,6 +258,8 @@ func cmdConnect(args []string) error {
 	defer ln.Close()
 
 	target := fmt.Sprintf("127.0.0.1:%d", *localPort)
+	// Always clear any stale ghost ADB entry from an earlier session on this port.
+	_, _ = runADBOutput("disconnect", target)
 	if sess.adbPort.Load() == 0 {
 		fmt.Println("Warning: phone has not detected a Wireless ADB port yet.")
 		fmt.Println("  -> Enable Wireless Debugging on your phone, or tap 'ADB Port' in the Airdraft app to set it manually.")
@@ -331,50 +333,71 @@ func cmdRun(args []string) error {
 	defer ln.Close()
 
 	target := fmt.Sprintf("127.0.0.1:%d", *localPort)
+	tryADBConnect := func() bool {
+		_, _ = runADBOutput("disconnect", target)
+		out, err := runADBOutput("connect", target)
+		if out != "" {
+			fmt.Printf("  ADB: %s\n", out)
+		}
+		if err != nil || !strings.Contains(strings.ToLower(out), "connected to") {
+			return false
+		}
+		// Verify device actually reached online "device" state (not "offline").
+		time.Sleep(400 * time.Millisecond)
+		state, serr := runADBOutput("-s", target, "get-state")
+		return serr == nil && strings.TrimSpace(state) == "device"
+	}
+
 	adbConnected := false
 	if sess.adbPort.Load() > 0 {
-		if out, err := runADBOutput("connect", target); err == nil &&
-			strings.Contains(strings.ToLower(out), "connected to") {
-			fmt.Printf("  ADB: %s\n", out)
-			adbConnected = true
-		} else {
-			fmt.Printf("  ADB: %s\n", out)
+		adbConnected = tryADBConnect()
+	}
+
+	// If initial connect failed (e.g. phone just rotated Wireless Debugging port), wait briefly
+	// for a fresh port update from the phone before prompting for 1-time pairing.
+	if !adbConnected {
+		select {
+		case <-sess.portUpdateCh:
+			time.Sleep(300 * time.Millisecond)
+			adbConnected = tryADBConnect()
+		case <-time.After(2200 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 
 	if !adbConnected {
-		fmt.Println("\n  1-Time Wireless Debugging setup needed on your phone:")
-		fmt.Println("  1. Open Airdraft on your phone -> tap 'Setup Live Debug'")
-		fmt.Println("  2. Tap 'Pair device with pairing code' in Android Wireless Debugging")
-		fmt.Println("  3. Enter the 6-digit code in the Airdraft notification — pairing happens automatically!")
-		fmt.Println("\n  Waiting for automatic pairing... (Ctrl+C to cancel)")
+		fmt.Println("\n  Waiting for Wireless Debugging connection (or 1-time pairing):")
+		fmt.Println("  • If already paired: make sure Wireless Debugging is ON on your phone (port updates automatically).")
+		fmt.Println("  • If first time: open Airdraft -> Guided Setup -> enter the 6-digit code in the notification.")
+		fmt.Println("\n  Waiting... (Ctrl+C to cancel)")
 
 	waitPairLoop:
 		for {
 			select {
+			case <-sess.portUpdateCh:
+				time.Sleep(300 * time.Millisecond)
+				if tryADBConnect() {
+					adbConnected = true
+					break waitPairLoop
+				}
 			case res := <-sess.pairResCh:
 				if res.OK {
 					time.Sleep(1200 * time.Millisecond)
-					if out, err := runADBOutput("connect", target); err == nil &&
-						strings.Contains(strings.ToLower(out), "connected to") {
-						fmt.Printf("  ADB: %s\n", out)
+					if tryADBConnect() {
 						adbConnected = true
 						break waitPairLoop
-					} else {
-						fmt.Printf("  ADB connect after pair: %s — retrying...\n", out)
-						time.Sleep(1500 * time.Millisecond)
-						if out2, err2 := runADBOutput("connect", target); err2 == nil &&
-							strings.Contains(strings.ToLower(out2), "connected to") {
-							fmt.Printf("  ADB: %s\n", out2)
-							adbConnected = true
-							break waitPairLoop
-						}
+					}
+					time.Sleep(1500 * time.Millisecond)
+					if tryADBConnect() {
+						adbConnected = true
+						break waitPairLoop
 					}
 				}
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-sess.closedCh:
-				return errors.New("tunnel closed while waiting for pairing")
+				return errors.New("tunnel closed while waiting for device")
 			}
 		}
 	}

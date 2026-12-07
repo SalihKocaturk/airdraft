@@ -44,9 +44,10 @@ type Session struct {
 	streamsMu    sync.RWMutex
 	streams      map[uint32]*tcpStream
 
-	pushAckCh chan protocol.PushAckPayload
-	pairResCh chan protocol.ADBPairResultPayload
-	helloCh   chan protocol.HelloPayload
+	pushAckCh    chan protocol.PushAckPayload
+	pairResCh    chan protocol.ADBPairResultPayload
+	portUpdateCh chan int
+	helloCh      chan protocol.HelloPayload
 	readyCh   chan struct{}
 	readyOnce sync.Once
 	closedCh  chan struct{}
@@ -117,10 +118,11 @@ func DialSession(ctx context.Context, dev PairedDevice) (*Session, error) {
 		cipher:    c,
 		conn:      conn,
 		mode:      mode,
-		streams:   make(map[uint32]*tcpStream),
-		pushAckCh: make(chan protocol.PushAckPayload, 64),
-		pairResCh: make(chan protocol.ADBPairResultPayload, 4),
-		helloCh:   make(chan protocol.HelloPayload, 1),
+		streams:      make(map[uint32]*tcpStream),
+		pushAckCh:    make(chan protocol.PushAckPayload, 64),
+		pairResCh:    make(chan protocol.ADBPairResultPayload, 4),
+		portUpdateCh: make(chan int, 8),
+		helloCh:      make(chan protocol.HelloPayload, 1),
 		readyCh:   make(chan struct{}),
 		closedCh:  make(chan struct{}),
 	}
@@ -286,6 +288,10 @@ func (s *Session) handleFrame(f protocol.Frame) {
 		if err := json.Unmarshal(f.Payload, &upd); err == nil && upd.Port > 0 {
 			s.adbPort.Store(int32(upd.Port))
 			fmt.Printf("[airdraft] Wireless ADB port auto-updated -> %d\n", upd.Port)
+			select {
+			case s.portUpdateCh <- upd.Port:
+			default:
+			}
 		}
 	case protocol.FrameTCPOpenOK:
 		s.streamsMu.RLock()
