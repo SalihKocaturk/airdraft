@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: airdraft-relay
+    runtime: docker
+    dockerfilePath: ./relay/Dockerfile
+    dockerContext: .
+    region: frankfurt
+    plan: free
+    healthCheckPath: /healthz
+    autoDeploy: true

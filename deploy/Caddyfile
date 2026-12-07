@@ -1,0 +1,8 @@
+{$AIRDRAFT_DOMAIN} {
+    encode zstd gzip
+
+    reverse_proxy relay:8443 {
+        # Keep long-lived WebSocket tunnels open cleanly
+        flush_interval -1
+    }
+}
