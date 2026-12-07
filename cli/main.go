@@ -394,6 +394,7 @@ func cmdRun(args []string) error {
 func cmdPush(args []string) error {
 	fs := flag.NewFlagSet("push", flag.ExitOnError)
 	deviceFlag := fs.String("device", "", "target paired device")
+	nameFlag := fs.String("name", "", "override app display name")
 	noteFlag := fs.String("note", "", "release note shown on phone")
 	versionFlag := fs.String("version", "", "optional build version label")
 	buildFirst := fs.Bool("build", false, "run `flutter build apk --debug` before pushing")
@@ -441,10 +442,41 @@ func cmdPush(args []string) error {
 		return err
 	}
 
-	cwd, _ := os.Getwd()
-	appName := filepath.Base(cwd)
-	fmt.Printf("Pushing %s to %s (%s E2EE)...\n", filepath.Base(apkPath), dev.Name, sess.mode)
+	appName := strings.TrimSpace(*nameFlag)
+	if appName == "" {
+		appName = inferAppNameFromAPK(apkPath)
+	}
+	fmt.Printf("Pushing %s (%s) to %s (%s E2EE)...\n", filepath.Base(apkPath), appName, dev.Name, sess.mode)
 	return sess.PushAPK(ctx, apkPath, appName, *versionFlag, *noteFlag)
+}
+
+func inferAppNameFromAPK(apkPath string) string {
+	abs, err := filepath.Abs(apkPath)
+	if err != nil {
+		return strings.TrimSuffix(filepath.Base(apkPath), filepath.Ext(apkPath))
+	}
+	// Walk upward looking for pubspec.yaml or settings.gradle to identify the actual project root.
+	dir := filepath.Dir(abs)
+	for i := 0; i < 8; i++ {
+		if raw, err := os.ReadFile(filepath.Join(dir, "pubspec.yaml")); err == nil {
+			for _, line := range strings.Split(string(raw), "\n") {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "name:") {
+					name := strings.TrimSpace(strings.TrimPrefix(trimmed, "name:"))
+					if name != "" {
+						return name
+					}
+				}
+			}
+			return filepath.Base(dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return strings.TrimSuffix(filepath.Base(apkPath), filepath.Ext(apkPath))
 }
 
 func cmdDevices() error {

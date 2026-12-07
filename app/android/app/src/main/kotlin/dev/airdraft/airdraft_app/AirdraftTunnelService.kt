@@ -723,13 +723,37 @@ class AirdraftTunnelService : Service() {
         private const val FRAME_ADB_PAIR_RESULT = 0x32
 
         fun saveBuildRecord(context: Context, push: IncomingPush, sha256: String) {
+            // Read the real app label & versionName directly from the APK manifest when available.
+            var resolvedAppName = push.appName
+            var resolvedVersion = push.version
+            try {
+                val pm = context.packageManager
+                @Suppress("DEPRECATION")
+                val pkgInfo = pm.getPackageArchiveInfo(push.tempFile.absolutePath, 0)
+                if (pkgInfo != null) {
+                    pkgInfo.applicationInfo?.let { appInfo ->
+                        appInfo.sourceDir = push.tempFile.absolutePath
+                        appInfo.publicSourceDir = push.tempFile.absolutePath
+                        val label = pm.getApplicationLabel(appInfo)?.toString()?.trim()
+                        if (!label.isNullOrBlank()) {
+                            resolvedAppName = label
+                        }
+                    }
+                    val vName = pkgInfo.versionName?.trim()
+                    if (resolvedVersion.isBlank() && !vName.isNullOrBlank()) {
+                        resolvedVersion = vName
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
             val prefs = context.getSharedPreferences("airdraft_builds", Context.MODE_PRIVATE)
             val existing = JSONArray(prefs.getString("history", "[]") ?: "[]")
             val entry = JSONObject().apply {
                 put("id", System.currentTimeMillis().toString())
-                put("appName", push.appName)
+                put("appName", resolvedAppName)
                 put("fileName", push.fileName)
-                put("version", push.version.ifBlank { "dev" })
+                put("version", resolvedVersion.ifBlank { "dev" })
                 put("releaseNote", push.releaseNote)
                 put("size", push.expectedSize)
                 put("sha256", sha256.take(12))
